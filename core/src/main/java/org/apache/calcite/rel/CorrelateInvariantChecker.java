@@ -398,18 +398,19 @@ public class CorrelateInvariantChecker {
 
   /** Checks the uses that are in the scope of the variables of a node.
    *
-   * @param scopeUses Uses of the free variables of the sub-plans that are
-   *                  the scope
-   * @param declared  Variables that the node declares
-   * @param rowType   Type of the row that these variables refer to
-   * @param free      Receives the uses of other variables, which stay free
+   * @param node     Node that declares the variables
+   * @param uses     Uses to check; a use directly in the expressions of
+   *                 {@code node} is not in the scope
+   * @param declared Variables that the node declares
+   * @param rowType  Type of the row that these variables refer to
+   * @param free     Receives the uses that are not in the scope
    * @return Ordinals of the fields that the uses in scope read
    */
-  private BitSet checkUsesInScope(Set<Use> scopeUses, Set<CorrelationId> declared,
-      RelDataType rowType, Set<Use> free) {
+  private BitSet checkUsesInScope(RelNode node, Set<Use> uses,
+      Set<CorrelationId> declared, RelDataType rowType, Set<Use> free) {
     final BitSet read = new BitSet();
-    for (Use use : scopeUses) {
-      if (!declared.contains(use.variable.id)) {
+    for (Use use : uses) {
+      if (use.node == node || !declared.contains(use.variable.id)) {
         free.add(use);
         continue;
       }
@@ -425,14 +426,15 @@ public class CorrelateInvariantChecker {
 
   /** Finds the uses in the row expressions of a node.
    *
-   * @param ownUses      Receives the uses that are not in a sub-query
-   * @param subQueryUses Receives the uses of the free variables of the
-   *                     sub-queries
+   * @return The uses that are directly in the expressions, for which
+   *         {@link Use#node} is {@code node}, and the uses of the free
+   *         variables of the sub-queries, for which it is another node
    */
-  private void addExpressionUses(RelNode node, Set<Use> ownUses, Set<Use> subQueryUses) {
+  private Set<Use> collectExpressionUses(RelNode node) {
+    final Set<Use> uses = new LinkedHashSet<>();
     final RexShuttle finder = new RexShuttle() {
       @Override public RexNode visitCorrelVariable(RexCorrelVariable variable) {
-        ownUses.add(new Use(variable, FULL_ROW, node));
+        uses.add(new Use(variable, FULL_ROW, node));
         return variable;
       }
 
@@ -440,14 +442,14 @@ public class CorrelateInvariantChecker {
         final RexNode expr = fieldAccess.getReferenceExpr();
         if (expr instanceof RexCorrelVariable) {
           final int field = fieldAccess.getField().getIndex();
-          ownUses.add(new Use((RexCorrelVariable) expr, field, node));
+          uses.add(new Use((RexCorrelVariable) expr, field, node));
           return fieldAccess;
         }
         return super.visitFieldAccess(fieldAccess);
       }
 
       @Override public RexNode visitSubQuery(RexSubQuery subQuery) {
-        subQueryUses.addAll(freeUsesOf(subQuery.rel));
+        uses.addAll(freeUsesOf(subQuery.rel));
         return super.visitSubQuery(subQuery);
       }
     };
@@ -463,6 +465,7 @@ public class CorrelateInvariantChecker {
     } else {
       node.accept(finder);
     }
+    return uses;
   }
 
   /** Returns the uses of the free variables of the sub-plan that has
@@ -485,16 +488,15 @@ public class CorrelateInvariantChecker {
             + describe(previous) + " and by " + describe(node));
       }
     }
+    final Set<Use> expressionUses = collectExpressionUses(node);
     final Set<Use> free = new LinkedHashSet<>();
-    final Set<Use> subQueryUses = new LinkedHashSet<>();
-    addExpressionUses(node, free, subQueryUses);
     if (node instanceof Correlate) {
       final Correlate correlate = (Correlate) node;
-      free.addAll(subQueryUses);
+      free.addAll(expressionUses);
       free.addAll(freeUsesOf(correlate.getLeft()));
       // The scope of the variable is the right input
       final BitSet read =
-          checkUsesInScope(freeUsesOf(correlate.getRight()), declared,
+          checkUsesInScope(node, freeUsesOf(correlate.getRight()), declared,
               correlate.getLeft().getRowType(), free);
       if (!correlate.getRequiredColumns().contains(ImmutableBitSet.fromBitSet(read))) {
         // Invariant 5: required columns
@@ -511,9 +513,9 @@ public class CorrelateInvariantChecker {
       // The variable refers to the row on which the node evaluates its row expressions
       final RelDataType rowType = inputRowType(node);
       if (rowType == null) {
-        free.addAll(subQueryUses);
+        free.addAll(expressionUses);
       } else {
-        checkUsesInScope(subQueryUses, declared, rowType, free);
+        checkUsesInScope(node, expressionUses, declared, rowType, free);
       }
       for (RelNode input : node.getInputs()) {
         free.addAll(freeUsesOf(input));
