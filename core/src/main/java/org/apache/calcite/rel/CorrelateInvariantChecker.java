@@ -36,10 +36,10 @@ import org.apache.calcite.util.ImmutableBitSet;
 import org.apache.calcite.util.Litmus;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Sets;
 
 import org.jspecify.annotations.Nullable;
 
-import java.util.BitSet;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
@@ -396,32 +396,42 @@ public class CorrelateInvariantChecker {
     }
   }
 
-  /** Checks the uses that are in the scope of the variables of a node.
+  /** Returns the uses that are in the scope of a variable that a node
+   * declares. A use directly in the expressions of the node is not in the
+   * scope.
    *
-   * @param node     Node that declares the variables
-   * @param uses     Uses to check; a use directly in the expressions of
-   *                 {@code node} is not in the scope
-   * @param declared Variables that the node declares
-   * @param rowType  Type of the row that these variables refer to
-   * @param free     Receives the uses that are not in the scope
-   * @return Ordinals of the fields that the uses in scope read
+   * @param node Node that declares the variables
+   * @param uses Uses of the free variables of the sub-plans of the node
    */
-  private BitSet checkUsesInScope(RelNode node, Set<Use> uses,
-      Set<CorrelationId> declared, RelDataType rowType, Set<Use> free) {
-    final BitSet read = new BitSet();
+  private static Set<Use> boundUses(RelNode node, Set<Use> uses) {
+    final Set<CorrelationId> declared = node.getVariablesSet();
+    final Set<Use> bound = new LinkedHashSet<>();
     for (Use use : uses) {
-      if (use.node == node || !declared.contains(use.variable.id)) {
-        free.add(use);
-        continue;
-      }
-      checkType(use, rowType);
-      if (use.field == FULL_ROW) {
-        read.set(0, rowType.getFieldCount());
-      } else {
-        read.set(use.field);
+      if (use.node != node && declared.contains(use.variable.id)) {
+        bound.add(use);
       }
     }
-    return read;
+    return bound;
+  }
+
+  /** Checks that the required columns of a Correlate contain each field that
+   * the uses of its variable read. */
+  private void checkRequiredColumns(Correlate correlate, Set<Use> bound) {
+    final ImmutableBitSet.Builder builder = ImmutableBitSet.builder();
+    for (Use use : bound) {
+      if (use.field == FULL_ROW) {
+        builder.set(0, correlate.getLeft().getRowType().getFieldCount());
+      } else {
+        builder.set(use.field);
+      }
+    }
+    final ImmutableBitSet read = builder.build();
+    if (!correlate.getRequiredColumns().contains(read)) {
+      // Invariant 5: required columns
+      violations.add("The right input of " + describe(correlate)
+          + " reads fields " + read + " of " + correlate.getCorrelationId()
+          + ", but requiredColumns is " + correlate.getRequiredColumns());
+    }
   }
 
   /** Finds the uses in the row expressions of a node.
@@ -468,6 +478,23 @@ public class CorrelateInvariantChecker {
     return uses;
   }
 
+  /** Checks the variables that a node declares. */
+  private void checkDeclarations(RelNode node) {
+    final Set<CorrelationId> declared = node.getVariablesSet();
+    for (CorrelationId id : declared) {
+      final RelNode previous = declarations.putIfAbsent(id, node);
+      if (previous != null && previous != node) {
+        // Invariant 1: unique ids
+        violations.add(id + " is declared by "
+            + describe(previous) + " and by " + describe(node));
+      }
+    }
+    if (declared.size() > 1) {
+      // Invariant 3: one variable per node
+      violations.add(describe(node) + " declares " + declared.size() + " variables");
+    }
+  }
+
   /** Returns the uses of the free variables of the sub-plan that has
    * {@code node0} as its root: the variables that the sub-plan uses, but
    * does not declare. Also makes the checks of each node of the sub-plan,
@@ -479,49 +506,51 @@ public class CorrelateInvariantChecker {
       // The plan is a DAG, and the checker reached this node on another path
       return known;
     }
-    final Set<CorrelationId> declared = node.getVariablesSet();
-    for (CorrelationId id : declared) {
-      final RelNode previous = declarations.putIfAbsent(id, node);
-      if (previous != null && previous != node) {
-        // Invariant 1: unique ids
-        violations.add(id + " is declared by "
-            + describe(previous) + " and by " + describe(node));
-      }
-    }
-    final Set<Use> expressionUses = collectExpressionUses(node);
-    final Set<Use> free = new LinkedHashSet<>();
-    if (node instanceof Correlate) {
-      final Correlate correlate = (Correlate) node;
-      free.addAll(expressionUses);
-      free.addAll(freeUsesOf(correlate.getLeft()));
-      // The scope of the variable is the right input
-      final BitSet read =
-          checkUsesInScope(node, freeUsesOf(correlate.getRight()), declared,
-              correlate.getLeft().getRowType(), free);
-      if (!correlate.getRequiredColumns().contains(ImmutableBitSet.fromBitSet(read))) {
-        // Invariant 5: required columns
-        violations.add("The right input of " + describe(correlate)
-            + " reads fields " + read + " of " + correlate.getCorrelationId()
-            + ", but requiredColumns is " + correlate.getRequiredColumns());
-      }
-    } else {
-      if (declared.size() > 1) {
-        // Invariant 3: one variable per node
-        violations.add(describe(node) + " declares " + declared.size() + " variables");
-      }
-      // A Project, Filter or Join can use its variable only in sub-queries.
-      // The variable refers to the row on which the node evaluates its row expressions
-      final RelDataType rowType = inputRowType(node);
-      if (rowType == null) {
-        free.addAll(expressionUses);
-      } else {
-        checkUsesInScope(node, expressionUses, declared, rowType, free);
-      }
-      for (RelNode input : node.getInputs()) {
-        free.addAll(freeUsesOf(input));
-      }
-    }
+    checkDeclarations(node);
+    final Set<Use> free =
+        node instanceof Correlate
+            ? freeUsesOfCorrelate((Correlate) node)
+            : freeUsesOfOther(node);
     freeUses.put(node, free);
+    return free;
+  }
+
+  /** Implements {@link #freeUsesOf} for a Correlate. The scope of its
+   * variable is the right input. */
+  private Set<Use> freeUsesOfCorrelate(Correlate correlate) {
+    final Set<Use> expressionUses = collectExpressionUses(correlate);
+    final Set<Use> leftUses = freeUsesOf(correlate.getLeft());
+    final Set<Use> rightUses = freeUsesOf(correlate.getRight());
+
+    final Set<Use> bound = boundUses(correlate, rightUses);
+    bound.forEach(use -> checkType(use, correlate.getLeft().getRowType()));
+    checkRequiredColumns(correlate, bound);
+
+    final Set<Use> free = new LinkedHashSet<>(expressionUses);
+    free.addAll(leftUses);
+    free.addAll(Sets.difference(rightUses, bound));
+    return free;
+  }
+
+  /** Implements {@link #freeUsesOf} for a node that is not a Correlate. The
+   * scope of the variable of a Project, Filter or Join is the sub-queries in
+   * its row expressions. Other nodes do not declare variables. */
+  private Set<Use> freeUsesOfOther(RelNode node) {
+    final Set<Use> free = new LinkedHashSet<>(collectExpressionUses(node));
+
+    // The variable refers to the row on which the node evaluates its row expressions
+    final RelDataType rowType = inputRowType(node);
+    if (rowType != null) {
+      final Set<Use> bound = boundUses(node, free);
+      bound.forEach(use -> checkType(use, rowType));
+      free.removeAll(bound);
+    }
+
+    // The inputs are not in the scope; an input can share a use with a
+    // sub-query, thus add these uses after the removal of the bound uses
+    for (RelNode input : node.getInputs()) {
+      free.addAll(freeUsesOf(input));
+    }
     return free;
   }
 
